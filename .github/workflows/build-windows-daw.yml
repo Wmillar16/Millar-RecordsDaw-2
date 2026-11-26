@@ -15,49 +15,69 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # If your source code is inside a .zip file in the repo, extract it into src_build/
-      # (If your files are already unzipped in the repo root, you can remove this step)
-      - name: Extract uploaded zip if present
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem -Filter *.zip | Select-Object -First 1
-          if ($zip) {
-            New-Item -ItemType Directory -Force -Path src_build | Out-Null
-            Expand-Archive -Path $zip.FullName -DestinationPath src_build -Force
-            $nested = Get-ChildItem -Path src_build -Directory | Select-Object -First 1
-            if ($nested -and (Test-Path (Join-Path $nested.FullName "Cargo.toml"))) {
-              Set-Location $nested.FullName
-            } elseif (Test-Path "src_build\Cargo.toml") {
-              Set-Location "src_build"
-            }
-            "WORKDIR=$(Get-Location)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          } else {
-            "WORKDIR=$(Get-Location)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          }
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.os }}-daw-v1
+          key: ${{ runner.os }}-daw-v2
 
-      - name: Build Windows release binary
-        working-directory: ${{ env.WORKDIR }}
-        shell: pwsh
-        run: cargo build --release
-
-      - name: Stage Windows executables
-        working-directory: ${{ env.WORKDIR }}
+      - name: Locate project and build Windows release EXE
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Get-ChildItem -Path target\release -Filter *.exe | Copy-Item -Destination dist\
+          $root = (Get-Location).Path
+
+          # Extract any .zip files in the repo if Cargo.toml isn't already at root
+          if (-not (Test-Path (Join-Path $root "Cargo.toml"))) {
+            Get-ChildItem -Path $root -Filter *.zip -Recurse | ForEach-Object {
+              $dest = Join-Path $root ("_extracted_" + $_.BaseName)
+              Expand-Archive -Path $_.FullName -DestinationPath $dest -Force
+            }
+          }
+
+          # Find the first Cargo.toml in the workspace/repo
+          $cargoFile = Get-ChildItem -Path $root -Filter "Cargo.toml" -Recurse |
+            Where-Object { $_.FullName -notmatch "\\target\\" } |
+            Select-Object -First 1
+
+          if (-not $cargoFile) {
+            Write-Host "Files in repo root:"
+            Get-ChildItem -Path $root -Recurse -Depth 3 | Select-Object FullName
+            throw "Could not find Cargo.toml anywhere in the repository or zip archives."
+          }
+
+          $projectDir = $cargoFile.Directory.FullName
+          Write-Host "Building Cargo project in: $projectDir"
+
+          Push-Location $projectDir
+          try {
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build --release failed with exit code $LASTEXITCODE"
+            }
+
+            $distDir = Join-Path $root "dist"
+            New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+            # Copy all built .exe files (excluding build scripts if any)
+            Get-ChildItem -Path (Join-Path $projectDir "target\release") -Filter *.exe |
+              Where-Object { $_.Name -notlike "build_script_build*" } |
+              Copy-Item -Destination $distDir -Force
+          } finally {
+            Pop-Location
+          }
+
+          $builtExes = Get-ChildItem -Path (Join-Path $root "dist") -Filter *.exe
+          if (-not $builtExes) {
+            throw "Build succeeded, but no .exe files were produced in target\release."
+          }
+          Write-Host "Staged EXEs:"
+          $builtExes | ForEach-Object { Write-Host " - $($_.Name)" }
 
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v7
         with:
           name: soundcraft-windows-exe
-          path: ${{ env.WORKDIR }}/dist/*.exe
+          path: dist/*.exe
           if-no-files-found: error
